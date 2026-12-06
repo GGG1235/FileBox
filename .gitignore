@@ -1,0 +1,12 @@
+.DS_Store
+*.pyc
+*.pyo
+__pycache__/
+.build/
+.swiftpm/
+*.xcarchive
+*.app
+*.ipa
+*.dmg
+.cache*
+Data/
