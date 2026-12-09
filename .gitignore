@@ -10,3 +10,11 @@ __pycache__/
 *.dmg
 .cache*
 Data/
+windows/node_modules/
+windows/dist/
+windows/dist-release/
+windows/.local/
+windows/src-tauri/target/
+windows/src-tauri/resources/bin/
+windows/src-tauri/resources/Engines/
+windows/src-tauri/resources/*.py

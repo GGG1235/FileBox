@@ -38,14 +38,35 @@ _direct_http_opener = build_opener(ProxyHandler({}))
 
 def fs_path(value):
     if sys.version_info[0] == 2 and isinstance(value, bytes):
-        return value.decode(sys.getfilesystemencoding() or 'utf-8')
+        return value.decode(sys.getfilesystemencoding() or 'utf-8', 'replace')
     return value
 
 
 def env_str(value):
     if sys.version_info[0] == 2 and isinstance(value, text_type):
-        return value.encode(sys.getfilesystemencoding() or 'utf-8')
+        return value.encode(sys.getfilesystemencoding() or 'utf-8', 'replace')
     return value
+
+
+def get_env_unicode(key, default=u''):
+    if sys.platform == 'win32' and sys.version_info[0] == 2:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            wkey = key.decode('utf-8') if isinstance(key, bytes) else key
+            req = k32.GetEnvironmentVariableW(wkey, None, 0)
+            if req == 0:
+                return default
+            buf = ctypes.create_unicode_buffer(req + 1)
+            got = k32.GetEnvironmentVariableW(wkey, buf, req + 1)
+            if got > 0:
+                return buf.value
+        except Exception:
+            pass
+    val = os.environ.get(key)
+    if val is None:
+        return default
+    return fs_path(val)
 
 
 def _get_pygame():
@@ -62,25 +83,26 @@ if sys.platform == 'darwin':
 
 SNAPSHOT_SLOT = '_filebox_snap-1'
 
-ENGINE_ROOT = fs_path(os.environ.get('FILEBOX_ENGINE_ROOT', ''))
-GAME_BASE = fs_path(os.environ.get('FILEBOX_GAME_BASE', ''))
-GAME_ROOT = fs_path(os.environ.get('FILEBOX_GAME_DIR', os.path.join(GAME_BASE, 'game')))
-SAVE_ROOT = fs_path(os.environ.get('FILEBOX_SAVE_DIR', os.path.join(GAME_BASE, 'saves')))
+ENGINE_ROOT = get_env_unicode('FILEBOX_ENGINE_ROOT', '')
+GAME_BASE = get_env_unicode('FILEBOX_GAME_BASE', '')
+GAME_ROOT = get_env_unicode('FILEBOX_GAME_DIR', os.path.join(GAME_BASE, 'game'))
+SAVE_ROOT = get_env_unicode('FILEBOX_SAVE_DIR', os.path.join(GAME_BASE, 'saves'))
 LOG_ROOT = os.path.join(SAVE_ROOT, 'logs')
 SCREENSHOT_ROOT = os.path.join(SAVE_ROOT, 'screenshots')
-FALLBACK_FONT = fs_path(os.environ.get('FILEBOX_FALLBACK_FONT', ''))
-CTRL_INFO_FILE = fs_path(os.environ.get('FILEBOX_CTRL_FILE', ''))
+FALLBACK_FONT = get_env_unicode('FILEBOX_FALLBACK_FONT', '')
+CTRL_INFO_FILE = get_env_unicode('FILEBOX_CTRL_FILE', '')
 CTRL_TOKEN = os.environ.get('FILEBOX_CTRL_TOKEN', '')
 INITIAL_MUTED = os.environ.get('FILEBOX_INITIAL_MUTE', '0') == '1'
 RESUME_SNAPSHOT = os.environ.get('FILEBOX_RESUME_SNAPSHOT', '1') == '1'
+HIDE_WIN_TASKBAR = os.environ.get('FILEBOX_HIDE_TASKBAR', '0') == '1'
 PARENT_PID = int(os.environ.get('FILEBOX_PARENT_PID', '0') or '0')
-LAUNCH_SPEC_FILE = fs_path(os.environ.get('FILEBOX_LAUNCH_SPEC_FILE', ''))
+LAUNCH_SPEC_FILE = get_env_unicode('FILEBOX_LAUNCH_SPEC_FILE', '')
 IS_IOS_EMBEDDED = os.environ.get('FILEBOX_IOS_EMBEDDED', '0') == '1'
 
 # Optional LAN Zero-Download Remote Streaming Config
 REMOTE_SERVER_URL = os.environ.get('FILEBOX_REMOTE_URL', '').rstrip('/')
 REMOTE_GAME_ID = os.environ.get('FILEBOX_REMOTE_GAME_ID', '')
-REMOTE_CACHE_DIR = fs_path(os.environ.get('FILEBOX_REMOTE_CACHE_DIR', os.path.join(SAVE_ROOT, '_stream_cache')))
+REMOTE_CACHE_DIR = get_env_unicode('FILEBOX_REMOTE_CACHE_DIR', os.path.join(SAVE_ROOT, '_stream_cache'))
 REMOTE_CACHE_LIMIT_BYTES = int(os.environ.get('FILEBOX_REMOTE_CACHE_MB', '512') or '512') * 1024 * 1024
 
 _hooks_installed = False
@@ -89,6 +111,8 @@ _control_server_started = False
 _watchdog_started = False
 _window_activated_once = False
 _local_muted = False
+_boss_prev_muted = False
+_boss_hidden = False
 _snapshot_saved = False
 _ios_hard_quit_requested = False
 
@@ -382,7 +406,104 @@ def _push_snapshots_to_remote():
 # macOS Accessory Window & Instant Snapshot Hooks
 # ============================================================================
 
+def _win_find_process_hwnds():
+    if sys.platform != 'win32':
+        return []
+    hwnds = []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        my_pid = os.getpid()
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, lparam):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == my_pid:
+                # Filter out dummy/message-only invisible helper windows unless already hidden by boss key
+                cls_buf = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, cls_buf, 64)
+                cname = cls_buf.value
+                if 'SDL' in cname or user32.IsWindowVisible(hwnd):
+                    hwnds.append(hwnd)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return hwnds
+
+
+def _win_apply_taskbar_stealth_if_needed():
+    if sys.platform != 'win32' or not HIDE_WIN_TASKBAR:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        for hwnd in _win_find_process_hwnds():
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_ex = (ex | WS_EX_TOOLWINDOW) & (~WS_EX_APPWINDOW)
+            if new_ex != ex:
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+    except Exception:
+        pass
+
+
+def _win_activate_window():
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        SW_SHOW = 5
+        for hwnd in _win_find_process_hwnds():
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            else:
+                user32.ShowWindow(hwnd, SW_SHOW)
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _win_set_boss_stealth(hide):
+    global _boss_hidden, _boss_prev_muted
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        SW_HIDE = 0
+        SW_SHOW = 5
+        if hide:
+            if not _boss_hidden:
+                _boss_prev_muted = _local_muted
+                _boss_hidden = True
+            _toggle_mute(True)
+            for hwnd in _win_find_process_hwnds():
+                user32.ShowWindow(hwnd, SW_HIDE)
+        else:
+            was_hidden = _boss_hidden
+            _boss_hidden = False
+            for hwnd in _win_find_process_hwnds():
+                user32.ShowWindow(hwnd, SW_SHOW)
+                user32.SetForegroundWindow(hwnd)
+            if was_hidden:
+                _toggle_mute(_boss_prev_muted)
+    except Exception:
+        pass
 def _mac_set_accessory_and_activate(bring_to_front=True):
+    if sys.platform == 'win32':
+        _win_apply_taskbar_stealth_if_needed()
+        if bring_to_front and not _boss_hidden:
+            _win_activate_window()
+        return
     if sys.platform != 'darwin' or IS_IOS_EMBEDDED or os.environ.get('RENPY_IOS') == '1':
         return
     try:
@@ -498,17 +619,23 @@ def _find_fallback_font():
         candidates.append(bundled_cjk)
     except Exception:
         pass
-    candidates.extend([
-        '/System/Library/Fonts/STHeiti Medium.ttc',
-        '/System/Library/Fonts/PingFang.ttc',
-        '/System/Library/Fonts/CoreUI/PingFangUI.ttc',
-        '/System/Library/Fonts/CoreUI/PingFang.ttc',
-        '/System/Library/Fonts/Core/PingFangUI.ttc',
-        '/System/Library/Fonts/Core/PingFang.ttc',
-        '/System/Library/Fonts/LanguageSupport/PingFang.ttc',
-        '/System/Library/Fonts/Supplemental/Songti.ttc',
-        '/System/Library/Fonts/Hiragino Sans GB.ttc',
-    ])
+    if sys.platform == 'win32':
+        windir = get_env_unicode('WINDIR', r'C:\Windows')
+        fonts_dir = os.path.join(windir, 'Fonts')
+        for fn in ('msyh.ttc', 'msyh.ttf', 'simhei.ttf', 'simsun.ttc', 'Deng.ttf', 'YuGothM.ttc', 'malgun.ttf'):
+            candidates.append(os.path.join(fonts_dir, fn))
+    else:
+        candidates.extend([
+            '/System/Library/Fonts/STHeiti Medium.ttc',
+            '/System/Library/Fonts/PingFang.ttc',
+            '/System/Library/Fonts/CoreUI/PingFangUI.ttc',
+            '/System/Library/Fonts/CoreUI/PingFang.ttc',
+            '/System/Library/Fonts/Core/PingFangUI.ttc',
+            '/System/Library/Fonts/Core/PingFang.ttc',
+            '/System/Library/Fonts/LanguageSupport/PingFang.ttc',
+            '/System/Library/Fonts/Supplemental/Songti.ttc',
+            '/System/Library/Fonts/Hiragino Sans GB.ttc',
+        ])
     for path in candidates:
         try:
             if path and os.path.isfile(path):
@@ -883,6 +1010,17 @@ def _install_late_engine_hooks():
             if hasattr(renpy.config, 'periodic_callbacks') and _ios_periodic_memory_guard not in renpy.config.periodic_callbacks:
                 renpy.config.periodic_callbacks.append(_ios_periodic_memory_guard)
 
+        if sys.platform == 'win32':
+            if hasattr(dcore.Interface, 'set_mode'):
+                if _orig_dcore_set_mode is None:
+                    _orig_dcore_set_mode = dcore.Interface.set_mode
+                orig_win_set_mode = _orig_dcore_set_mode
+                def filebox_win_set_mode(self, *args, **kwargs):
+                    rv = orig_win_set_mode(self, *args, **kwargs)
+                    _win_apply_taskbar_stealth_if_needed()
+                    return rv
+                dcore.Interface.set_mode = filebox_win_set_mode
+
         if sys.platform == 'darwin' and not is_ios_runtime:
             if hasattr(dcore.Interface, 'set_mode'):
                 if _orig_dcore_set_mode is None:
@@ -1123,6 +1261,27 @@ def _install_font_and_runtime_hooks():
 
 
 def _parent_watchdog_loop():
+    if sys.platform == 'win32' and PARENT_PID > 0:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            SYNCHRONIZE = 0x00100000
+            h_proc = k32.OpenProcess(SYNCHRONIZE, False, PARENT_PID)
+            if not h_proc:
+                _request_quit()
+                time.sleep(2.0)
+                os._exit(0)
+            while True:
+                res = k32.WaitForSingleObject(h_proc, 1500)
+                if res != 0x00000102:  # Not WAIT_TIMEOUT -> parent exited or invalid
+                    k32.CloseHandle(h_proc)
+                    _request_quit()
+                    time.sleep(2.0)
+                    os._exit(0)
+        except Exception:
+            return
+        return
+
     while True:
         time.sleep(1.5)
         try:
@@ -1461,6 +1620,18 @@ def _control_server_loop():
             elif cmd == 'MUTE_TOGGLE':
                 state = _toggle_mute()
                 reply = 'MUTED:1' if state else 'MUTED:0'
+            elif cmd == 'MUTE_ON':
+                state = _toggle_mute(True)
+                reply = 'MUTED:1'
+            elif cmd == 'MUTE_OFF':
+                state = _toggle_mute(False)
+                reply = 'MUTED:0'
+            elif cmd == 'BOSS_HIDE':
+                _win_set_boss_stealth(True)
+                reply = 'HIDDEN:1'
+            elif cmd == 'BOSS_SHOW':
+                _win_set_boss_stealth(False)
+                reply = 'HIDDEN:0'
             elif cmd == 'ACTIVATE':
                 if not _invoke_on_main_thread(lambda: _mac_set_accessory_and_activate(bring_to_front=True)):
                     _mac_set_accessory_and_activate(bring_to_front=True)

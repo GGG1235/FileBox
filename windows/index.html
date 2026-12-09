@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FileBox</title>
+    <script>
+      if (window.location.search.includes("window=ball")) {
+        document.documentElement.classList.add("ball-window");
+      }
+    </script>
+    <style>
+      html.ball-window,
+      html.ball-window body,
+      html.ball-window #root {
+        background: transparent !important;
+        overflow: hidden !important;
+        user-select: none;
+      }
+    </style>
+  </head>
+  <body class="bg-[#0f1117] text-slate-100 antialiased selection:bg-indigo-500/30">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
